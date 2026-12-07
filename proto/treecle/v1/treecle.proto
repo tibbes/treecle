@@ -1,0 +1,214 @@
+syntax = "proto3";
+
+package treecle.v1;
+
+option go_package = "github.com/tibbes/treecle/internal/pb";
+
+// Every request names its document: the absolute path of a Markdown file.
+// The server loads a document when a client first uses it and drops it from
+// memory when no client is using it any more (see Watch). Node ids are
+// unique within a document and last only while it is loaded.
+
+// A node in the outline. The document root has an empty id and title.
+message Node {
+  string id = 1;
+  string title = 2;
+  // Markdown. Never contains headings (they would be child nodes).
+  string body = 3;
+  // Number of children omitted from this view because of a depth limit.
+  int32 hidden_children = 4;
+  repeated Node children = 5;
+}
+
+message PathEntry {
+  string id = 1;
+  string title = 2;
+}
+
+message GetRequest {
+  // Empty means the document root.
+  string id = 1;
+  // Levels of descendants to include. Unset means unlimited.
+  optional int32 depth = 2;
+  string document = 3;
+}
+
+message GetResponse {
+  Node node = 1;
+  // Ancestors of the node, outermost first, excluding the root.
+  repeated PathEntry path = 2;
+  uint64 version = 3;
+}
+
+message GetMarkdownResponse {
+  string markdown = 1;
+  repeated PathEntry path = 2;
+}
+
+message InsertRequest {
+  string parent_id = 1;
+  // Position among the parent's children. Unset appends.
+  optional int32 index = 2;
+  oneof content {
+    // Headings become nodes; text before the first heading is appended to
+    // the parent's body.
+    string markdown = 3;
+    // New nodes; they and their descendants must not have ids.
+    Nodes nodes = 4;
+  }
+  string document = 5;
+}
+
+message Nodes {
+  repeated Node nodes = 1;
+}
+
+message InsertResponse {
+  // IDs of the inserted top-level nodes.
+  repeated string ids = 1;
+}
+
+message ReplaceRequest {
+  string id = 1;
+  string markdown = 2;
+  string document = 3;
+}
+
+message ReplaceResponse {
+  int32 created = 1;
+  int32 updated = 2;
+  int32 deleted = 3;
+}
+
+message UpdateRequest {
+  string id = 1;
+  optional string title = 2;
+  optional string body = 3;
+  string document = 4;
+}
+
+message UpdateResponse {}
+
+message DeleteRequest {
+  string id = 1;
+  string document = 2;
+}
+
+message DeleteResponse {}
+
+message MoveRequest {
+  string id = 1;
+  string new_parent_id = 2;
+  // Position among the new parent's children, after removal from the old
+  // position. Unset appends.
+  optional int32 index = 3;
+  string document = 4;
+}
+
+message MoveResponse {}
+
+message SearchRequest {
+  string query = 1;
+  // Maximum results; 0 means unlimited.
+  int32 limit = 2;
+  string document = 3;
+}
+
+message SearchResult {
+  string id = 1;
+  string title = 2;
+  repeated PathEntry path = 3;
+}
+
+message SearchResponse {
+  repeated SearchResult results = 1;
+}
+
+message WatchRequest {
+  string document = 1;
+}
+
+message WatchEvent {
+  // The tree's version after a change. Versions may be skipped.
+  uint64 version = 1;
+}
+
+// Actions are external programs run on a node; see package actions.
+
+message ListActionsRequest {}
+
+message ListActionsResponse {
+  repeated string names = 1;
+  // Directory the actions are loaded from.
+  string dir = 2;
+}
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_RUNNING = 1;
+  RUN_STATE_SUCCEEDED = 2;
+  RUN_STATE_FAILED = 3;
+  RUN_STATE_CANCELLED = 4;
+}
+
+message Run {
+  int64 id = 1;
+  string node_id = 2;
+  string action = 3;
+  RunState state = 4;
+  int64 started_unix_ms = 5;
+  // Zero while running.
+  int64 done_unix_ms = 6;
+  // Tail of the process's combined output.
+  string output = 7;
+  string document = 8;
+}
+
+message StartRunRequest {
+  string node_id = 1;
+  string action = 2;
+  string document = 3;
+}
+
+message CancelRunRequest {
+  int64 id = 1;
+}
+
+message CancelRunResponse {}
+
+message ListRunsRequest {
+  // Only runs on this document.
+  string document = 1;
+}
+
+message ListRunsResponse {
+  repeated Run runs = 1;
+}
+
+message InfoRequest {}
+
+message InfoResponse {
+  // Incremented on incompatible changes; clients refuse other versions.
+  int32 protocol = 1;
+}
+
+service Treecle {
+  rpc Info(InfoRequest) returns (InfoResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc GetMarkdown(GetRequest) returns (GetMarkdownResponse);
+  rpc Insert(InsertRequest) returns (InsertResponse);
+  rpc Replace(ReplaceRequest) returns (ReplaceResponse);
+  rpc Update(UpdateRequest) returns (UpdateResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc Move(MoveRequest) returns (MoveResponse);
+  rpc Search(SearchRequest) returns (SearchResponse);
+  rpc ListActions(ListActionsRequest) returns (ListActionsResponse);
+  rpc StartRun(StartRunRequest) returns (Run);
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  // Streams the document's current version immediately, then after each
+  // change to it or to runs (the version may then be unchanged). The
+  // document stays loaded while any Watch on it is open, so clients that
+  // hold node ids between calls keep a Watch open.
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+}
