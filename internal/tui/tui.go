@@ -41,6 +41,7 @@ const (
 	modeEditBody
 	modeConfirmDelete
 	modePickAction
+	modeSearch
 )
 
 type row struct {
@@ -73,8 +74,17 @@ type model struct {
 	editPending bool
 	version     uint64
 	// runs holds the latest action run for each node.
-	runs         map[string]*pb.Run
-	actions      []string // offered by the action picker
+	runs    map[string]*pb.Run
+	actions []string // offered by the action picker
+	// Search (see search.go): the query being typed, its terms, the nodes
+	// matching and their ancestors, the selection before the search, and
+	// the last accepted query, for n and N.
+	search       textinput.Model
+	terms        []string
+	matches      map[string]bool
+	onPath       map[string]bool
+	searchFrom   string
+	lastQuery    string
 	showHelp     bool
 	disconnected bool
 	// reconnected is set after connecting to a (possibly restarted) server
@@ -88,6 +98,8 @@ type model struct {
 func newModel(c pb.TreecleClient, document string) *model {
 	ti := textinput.New()
 	ti.Prompt = ""
+	si := textinput.New()
+	si.Prompt = ""
 	ta := textarea.New()
 	ta.ShowLineNumbers = false
 	ta.Prompt = ""
@@ -98,6 +110,7 @@ func newModel(c pb.TreecleClient, document string) *model {
 		root:      &outline.Node{},
 		collapsed: map[string]bool{},
 		title:     ti,
+		search:    si,
 		body:      ta,
 		width:     80,
 		height:    24,
@@ -263,11 +276,18 @@ func (m *model) remapIDs(root *outline.Node) {
 
 func (m *model) rebuildRows() {
 	m.rows = m.rows[:0]
+	filter := m.filtering()
+	if filter {
+		m.findMatches()
+	}
 	var rec func(n *outline.Node, depth int)
 	rec = func(n *outline.Node, depth int) {
 		for _, c := range n.Children {
+			if filter && !m.matches[c.ID] && !m.onPath[c.ID] {
+				continue
+			}
 			m.rows = append(m.rows, row{c, depth})
-			if !m.collapsed[c.ID] {
+			if m.expanded(c) {
 				rec(c, depth+1)
 			}
 		}
@@ -276,6 +296,13 @@ func (m *model) rebuildRows() {
 	found := false
 	if i := m.rowOf(m.selID); i >= 0 {
 		m.sel, found = i, true
+	}
+	// While searching, the selection is always on a match.
+	if filter && !m.matches[m.selID] {
+		if i := m.matchRow(-1, 1); i >= 0 {
+			m.sel, found = i, true
+			m.selID = m.rows[i].node.ID
+		}
 	}
 	m.sel = max(0, min(m.sel, len(m.rows)-1))
 	// While a just-inserted node is pending, keep it as the selection.
@@ -288,6 +315,15 @@ func (m *model) rebuildRows() {
 		m.selID = ""
 	}
 	m.scroll()
+}
+
+// expanded reports whether n's children are shown: while searching, those
+// of ancestors of matches; otherwise those of nodes not folded.
+func (m *model) expanded(n *outline.Node) bool {
+	if m.filtering() {
+		return m.onPath[n.ID]
+	}
+	return !m.collapsed[n.ID]
 }
 
 func (m *model) rowOf(id string) int {
@@ -388,7 +424,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setTree(msg.root)
 		if m.byID[m.editID] != nil {
 			m.editPending = false
-		} else if m.mode != modeNormal && !m.editPending {
+		} else if (m.mode == modeEditTitle || m.mode == modeEditBody) && !m.editPending {
 			m.mode = modeNormal
 			m.status = "the node being edited was deleted"
 		}
@@ -442,6 +478,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateEditTitle(msg)
 	case modeEditBody:
 		return m.updateEditBody(msg)
+	case modeSearch:
+		return m.updateSearch(msg)
 	case modePickAction:
 		if k, ok := msg.(tea.KeyPressMsg); ok {
 			m.mode = modeNormal
@@ -474,6 +512,12 @@ func (m *model) updateNormal(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "?":
 		m.showHelp = !m.showHelp
+	case "/":
+		return m, m.startSearch()
+	case "n":
+		m.jumpToMatch(1)
+	case "N":
+		m.jumpToMatch(-1)
 	case "up", "k":
 		m.selectRow(m.sel - 1)
 	case "down", "j":
@@ -847,7 +891,7 @@ func (m *model) View() tea.View {
 		n := r.node
 		marker := "• "
 		if len(n.Children) > 0 {
-			if m.collapsed[n.ID] {
+			if !m.expanded(n) {
 				marker = "▸ "
 			} else {
 				marker = "▾ "
@@ -860,12 +904,21 @@ func (m *model) View() tea.View {
 			line = prefix + m.title.View()
 		} else {
 			title := n.Title
-			if title == "" {
+			switch {
+			case title == "":
 				title = styleDim.Render("(untitled)")
+			case m.filtering() && m.matches[n.ID]:
+				title = highlight(title, m.terms)
+			case m.filtering(): // an ancestor of a match
+				title = styleDim.Render(title)
 			}
 			line = prefix + title
 			if n.Body != "" {
-				line += styleDim.Render(" ≡")
+				if m.filtering() && m.matches[n.ID] && containsAny(n.Body, m.terms) {
+					line += " " + styleMatch.Render("≡")
+				} else {
+					line += styleDim.Render(" ≡")
+				}
 			}
 			if r := m.runs[n.ID]; r != nil {
 				switch r.State {
@@ -875,7 +928,7 @@ func (m *model) View() tea.View {
 					line += styleErr.Render(" ✗ " + r.Action)
 				}
 			}
-			if m.collapsed[n.ID] {
+			if len(n.Children) > 0 && !m.expanded(n) {
 				count := -1
 				n.Walk(func(*outline.Node) bool { count++; return true })
 				line += styleDim.Render(fmt.Sprintf(" (%d)", count))
@@ -887,7 +940,11 @@ func (m *model) View() tea.View {
 		}
 		left = append(left, line)
 	}
-	if len(m.rows) == 0 {
+	switch {
+	case len(m.rows) > 0:
+	case m.filtering():
+		left = append(left, styleDim.Render("No matches."))
+	default:
 		left = append(left, styleDim.Render("Empty outline. Press Enter to add a node."))
 	}
 	leftPane := lipgloss.NewStyle().Width(lw).Height(h).MaxHeight(h).Render(strings.Join(left, "\n"))
@@ -911,6 +968,16 @@ func (m *model) View() tea.View {
 		statusLine = styleStatus.Render("Press a number to run an action · any other key: cancel")
 	case m.mode == modeEditBody:
 		statusLine = styleStatus.Render("Esc or Ctrl-S: save · Ctrl-C: cancel")
+	case m.mode == modeSearch:
+		m.search.SetWidth(min(ansi.StringWidth(m.search.Value())+1, max(10, m.width/2)))
+		hint := "type to search titles and text"
+		if m.filtering() {
+			hint = fmt.Sprintf("%d match", len(m.matches))
+			if len(m.matches) != 1 {
+				hint += "es"
+			}
+		}
+		statusLine = "/" + m.search.View() + styleStatus.Render("  "+hint+" · ↑↓ next/previous · Enter: go there · Esc: cancel")
 	case m.showHelp:
 		statusLine = styleStatus.Render("? close help")
 	default:
@@ -930,6 +997,7 @@ var helpText = [][2]string{
 	{"Space z", "toggle fold"},
 	{"Z", "toggle fold of whole subtree"},
 	{"g G", "first / last"},
+	{"/", "search; then n N next / previous"},
 	{"Enter o", "new sibling below"},
 	{"O", "new sibling above"},
 	{"a", "new child"},
@@ -986,6 +1054,8 @@ func (m *model) detail() string {
 	b.WriteString(styleBold.Render(n.Title) + styleDim.Render("  #"+n.ID) + "\n\n")
 	if n.Body == "" {
 		b.WriteString(styleDim.Render("(no text — press b to edit, E for $EDITOR)"))
+	} else if m.filtering() {
+		b.WriteString(highlight(n.Body, m.terms))
 	} else {
 		b.WriteString(n.Body)
 	}

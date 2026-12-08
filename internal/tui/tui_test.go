@@ -13,9 +13,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tibbes/treecle/internal/actions"
+	"github.com/tibbes/treecle/internal/library"
 	"github.com/tibbes/treecle/internal/outline"
 	"github.com/tibbes/treecle/internal/rpc"
-	"github.com/tibbes/treecle/internal/library"
 )
 
 // harness drives the model synchronously against a real server.
@@ -106,6 +106,7 @@ func (h *harness) keys(s string) {
 	named := map[string]tea.Key{
 		"enter": {Code: tea.KeyEnter}, "esc": {Code: tea.KeyEscape}, "tab": {Code: tea.KeyTab},
 		"s-tab": {Code: tea.KeyTab, Mod: tea.ModShift}, "space": {Code: tea.KeySpace, Text: " "},
+		"up": {Code: tea.KeyUp}, "down": {Code: tea.KeyDown}, "bs": {Code: tea.KeyBackspace},
 	}
 	for s != "" {
 		var k tea.Key
@@ -283,4 +284,59 @@ func TestStartsCollapsed(t *testing.T) {
 	if s := h.screen(); !strings.Contains(s, "▸ A1") || strings.Contains(s, "A1a") {
 		t.Fatalf("A1 not collapsed:\n%s", s)
 	}
+}
+
+func TestSearch(t *testing.T) {
+	h := newHarnessWith(t, "# Fruit\n## Apple\nCrisp and red.\n## Pear\n# Veg\n## Leek\n### Red leek\n# Notes")
+	sel := func(want string) {
+		t.Helper()
+		if n := h.m.selected(); n == nil || n.Title != want {
+			t.Fatalf("selected %+v, want %q\n%s", n, want, h.screen())
+		}
+	}
+	h.keys("G/red") // from Notes; matches Apple (by its text) and Red leek
+	s := h.screen()
+	for _, want := range []string{"Fruit", "Apple", "Veg", "Leek", "Red leek", "2 matches"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("%q missing:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "Pear") || strings.Contains(s, "• Notes") {
+		t.Fatalf("non-matches shown:\n%s", s)
+	}
+	sel("Apple")
+	h.keys("<down>") // skips the ancestors Veg and Leek
+	sel("Red leek")
+	h.keys("<down><up>")
+	sel("Apple")
+	h.keys("<down><enter>") // back to the outline, unfolded just to Red leek
+	sel("Red leek")
+	if s := h.screen(); !strings.Contains(s, "▸ Fruit") || !strings.Contains(s, "▾ Leek") {
+		t.Fatalf("folds not restored:\n%s", s)
+	}
+
+	h.keys("n") // wraps round to Apple
+	sel("Apple")
+	if !strings.Contains(h.screen(), "/red: 1 of 2") {
+		t.Fatalf("no count:\n%s", h.screen())
+	}
+	h.keys("N")
+	sel("Red leek")
+
+	h.keys("/zzz")
+	if !strings.Contains(h.screen(), "No matches.") {
+		t.Fatalf("screen:\n%s", h.screen())
+	}
+	h.keys("<bs><bs><bs>") // an empty query shows the outline again
+	sel("Red leek")
+	h.keys("eek<space>apple<esc>") // nothing matches "eek apple"; Esc goes back
+	sel("Red leek")
+	if h.m.mode != modeNormal || h.m.lastQuery != "red" {
+		t.Fatalf("mode %v, last query %q", h.m.mode, h.m.lastQuery)
+	}
+
+	h.keys("/leek red<enter>") // all words, in any order
+	sel("Red leek")
+	h.keys("g/pea<enter>")
+	sel("Pear")
 }
